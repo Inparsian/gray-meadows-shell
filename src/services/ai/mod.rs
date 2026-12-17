@@ -20,7 +20,7 @@ pub static CHANNEL: OnceLock<BroadcastChannel<AiChannelMessage>> = OnceLock::new
 pub static SESSION: OnceLock<AiSession> = OnceLock::new();
 
 static SERVICES: LazyLock<Vec<Box<dyn services::AiService>>> = LazyLock::new(|| vec![
-    Box::new(services::openai::OpenAiService::default()),
+    Box::new(services::openai::OpenAiService {}),
     Box::new(services::gemini::GeminiService {}),
 ]);
 
