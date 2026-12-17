@@ -10,7 +10,7 @@ use gemini_rust::{
     ThinkingConfig, ThinkingLevel, Tool, ToolConfig,
 };
 
-use crate::config::{AiService as AiConfigService, GeminiThinkingLevel, read_config};
+use crate::config::{AiService as AiConfigService, Config, GeminiThinkingLevel, read_config};
 use crate::utils::broadcast::BroadcastChannel;
 use crate::services::ai::images::load_image_data;
 use crate::services::ai::tools::gemini::add_gemini_tools;
@@ -21,10 +21,37 @@ use super::super::{AiChannelMessage, AiConversationItem, AiConversationItemPaylo
 pub struct GeminiService;
 
 impl GeminiService {
-    fn transform_items_into_builder(items: Vec<AiConversationItem>, client: &Gemini) -> ContentBuilder {
+    fn make_client(app_config: &Config) -> Gemini {
+        Gemini::with_model(app_config.ai.gemini.api_key.as_str(), format!("models/{}", app_config.ai.gemini.model.as_str()))
+            .expect("Failed to create Gemini client")
+    }
+    
+    fn transform_items_into_builder(items: Vec<AiConversationItem>, app_config: &Config) -> ContentBuilder {
+        let client = Self::make_client(app_config);
         let mut assistant_parts: Vec<Part> = vec![];
         let mut user_parts: Vec<Part> = vec![];
-        let mut builder = client.generate_content();
+        let mut builder = client.generate_content()
+            .with_system_prompt(transform_variables(app_config.ai.prompt.as_str()))
+            .with_tool_config(ToolConfig {
+                function_calling_config: None,
+                include_server_side_tool_invocations: Some(true),
+                retrieval_config: None,
+            })
+            .with_thinking_config(ThinkingConfig {
+                thinking_budget: (!matches!(app_config.ai.gemini.thinking_level, GeminiThinkingLevel::Low | GeminiThinkingLevel::High))
+                    .then_some(app_config.ai.gemini.thinking_budget as i32),
+                include_thoughts: Some(true),
+                thinking_level: match app_config.ai.gemini.thinking_level {
+                    GeminiThinkingLevel::Low => Some(ThinkingLevel::Low),
+                    GeminiThinkingLevel::High => Some(ThinkingLevel::High),
+                    _ => None,
+                },
+            });
+    
+        builder = add_gemini_tools(builder);
+        builder = builder.with_tool(Tool::GoogleSearch {
+            google_search: GoogleSearchConfig {}
+        });
 
         let flush_assistant_parts = |assistant_parts: &mut Vec<Part>, builder: &mut ContentBuilder| {
             if !assistant_parts.is_empty() {
@@ -150,7 +177,7 @@ impl GeminiService {
         }
 
         flush_user_parts(&mut user_parts, &mut builder);
-
+    
         builder
     }
 }
@@ -167,41 +194,11 @@ impl super::AiService for GeminiService {
         stop_cycle_signal: Arc<watch::Sender<bool>>,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<super::AiServiceResult>> + 'static + Send>> {
         let channel = channel.clone();
-        let config = read_config();
-
-        let api_key = config.ai.gemini.api_key.clone();
-        let model = config.ai.gemini.model.clone();
-        let system_prompt = config.ai.prompt.clone();
-        let thinking_budget = config.ai.gemini.thinking_budget as i32;
-        let thinking_level = config.ai.gemini.thinking_level.clone();
+        let config = read_config().clone();
 
         Box::pin(async move {
             let mut stop_cycle = stop_cycle_signal.subscribe();
-            let client = Gemini::with_model(api_key, format!("models/{}", model))
-                .expect("Failed to create Gemini client");
-
-            let mut builder = Self::transform_items_into_builder(items, &client)
-                .with_system_prompt(transform_variables(system_prompt.as_str()))
-                .with_tool_config(ToolConfig {
-                    function_calling_config: None,
-                    include_server_side_tool_invocations: Some(true),
-                    retrieval_config: None,
-                })
-                .with_thinking_config(ThinkingConfig {
-                    thinking_budget: (!matches!(thinking_level, GeminiThinkingLevel::Low | GeminiThinkingLevel::High))
-                        .then_some(thinking_budget),
-                    include_thoughts: Some(true),
-                    thinking_level: match thinking_level {
-                        GeminiThinkingLevel::Low => Some(ThinkingLevel::Low),
-                        GeminiThinkingLevel::High => Some(ThinkingLevel::High),
-                        _ => None,
-                    },
-                });
-            
-            builder = add_gemini_tools(builder);
-            builder = builder.with_tool(Tool::GoogleSearch {
-                google_search: GoogleSearchConfig {}
-            });
+            let builder = Self::transform_items_into_builder(items, &config);
 
             let mut should_request_more = true;
             // Items in the order Gemini produced them

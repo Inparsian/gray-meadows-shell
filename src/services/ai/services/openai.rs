@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use tokio::sync::watch;
 use futures::StreamExt as _;
 use async_openai::Client;
@@ -10,7 +10,7 @@ use async_openai::types::responses::{
     AssistantRole, CreateResponseArgs, FunctionCallOutput, FunctionCallOutputItemParam, FunctionTool, FunctionToolCall, ImageDetail, InputContent, InputImageContent, InputMessage, InputRole, InputTextContent, Item, MessageItem, OutputContent, OutputItem, OutputMessage, OutputMessageContent, OutputStatus, OutputTextContent, Reasoning, ReasoningEffort, ReasoningItem, ReasoningSummary, ResponseStream, ResponseStreamEvent, ServiceTierResponses, SummaryPart, SummaryTextContent, Tool, WebSearchCallStatus, WebSearchToolArgs, WebSearchToolCall
 };
 
-use crate::config::{AiService as AiConfigService, OpenAiReasoningEffort, OpenAiServiceTier, read_config};
+use crate::config::{AiService as AiConfigService, Config, OpenAiReasoningEffort, OpenAiServiceTier, read_config};
 use crate::utils::broadcast::BroadcastChannel;
 use super::super::variables::transform_variables;
 use super::super::{AiChannelMessage, AiConversationItem, AiConversationItemPayload, AiConversationDelta};
@@ -18,14 +18,11 @@ use super::super::images::load_image_data;
 use super::super::types::AiFunction;
 use super::super::tools;
 
-#[derive(Debug, Default, Clone)]
-pub struct OpenAiService {
-    pub client: Arc<RwLock<Option<Client<OpenAIConfig>>>>,
-}
+#[derive(Clone)]
+pub struct OpenAiService {}
 
 impl OpenAiService {
-    fn make_client(&self) {
-        let app_config = read_config();
+    fn make_client(app_config: &Config) -> Client<OpenAIConfig> {
         let mut config = OpenAIConfig::new()
             .with_api_key(app_config.ai.openai.api_key.as_str());
 
@@ -33,20 +30,11 @@ impl OpenAiService {
             config = config.with_api_base(app_config.ai.openai.api_base.as_str());
         }
 
-        self.client.write().unwrap().replace(Client::with_config(config));
+        Client::with_config(config)
     }
 
-    async fn create_stream(&self, items: Vec<AiConversationItem>) -> Result<ResponseStream, OpenAIError> {
-        if self.client.read().unwrap().is_none() {
-            self.make_client();
-        }
-
-        let client = {
-            let client_guard = self.client.read().unwrap();
-            client_guard.as_ref().unwrap().clone()
-        };
-
-        let app_config = read_config().clone();
+    async fn create_stream(app_config: &Config, items: Vec<AiConversationItem>) -> Result<ResponseStream, OpenAIError> {
+        let client = Self::make_client(app_config);
         let mut native_items = Self::transform_items_into_native(items);
 
         native_items.insert(0, Item::Message(MessageItem::Input(InputMessage {
@@ -301,13 +289,10 @@ impl super::AiService for OpenAiService {
         stop_cycle_signal: Arc<watch::Sender<bool>>,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<super::AiServiceResult>> + 'static + Send>> {
         let channel = channel.clone();
-        let client = self.client.clone();
+        let config = read_config().clone();
 
         Box::pin(async move {
             let mut stop_cycle = stop_cycle_signal.subscribe();
-            let service = OpenAiService {
-                client
-            };
 
             let mut should_request_more = true;
             // Keyed by output index so items come out in the order the API produced them
@@ -321,7 +306,7 @@ impl super::AiService for OpenAiService {
             }
 
             let mut stream = tokio::select! {
-                result = service.create_stream(items) => result?,
+                result = OpenAiService::create_stream(&config, items) => result?,
                 _ = stop_cycle.changed() => {
                     let _ = stop_cycle_signal.send(false);
                     return Ok(super::AiServiceResult {
